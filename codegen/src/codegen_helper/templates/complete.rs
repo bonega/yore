@@ -3,12 +3,14 @@ use alloc::borrow::Cow;
 
 use crate::{
     decoder::{self, Entry},
-    encoder::Encoder,
+    encoder::{EncodeTable, Encoder},
     CodePage,
 };
 
 #[cfg(feature = "alloc")]
 use crate::decoder::complete::decode_helper;
+#[cfg(feature = "alloc")]
+use crate::encoder::encode_helper;
 
 #[cfg(feature = "alloc")]
 use crate::{DecodeError, EncodeError};
@@ -79,7 +81,7 @@ impl CODERSTRUCT {
     #[cfg(feature = "alloc")]
     #[inline(always)]
     pub fn encode(self, s: &str) -> Result<Cow<'_, [u8]>, EncodeError> {
-        self.encode_helper(s, None)
+        encode_helper(&ENCODE_TABLE, s, None)
     }
 
     /// Encode UTF-8 string into CODERSTRUCT byte-encoding
@@ -96,7 +98,7 @@ impl CODERSTRUCT {
     #[cfg(feature = "alloc")]
     #[inline(always)]
     pub fn encode_lossy(self, s: &str, fallback: u8) -> Cow<'_, [u8]> {
-        self.encode_helper(s, Some(fallback)).unwrap()
+        encode_helper(&ENCODE_TABLE, s, Some(fallback)).unwrap()
     }
 
     /// Encode a single Unicode `char` into its CODERSTRUCT byte.
@@ -114,10 +116,7 @@ impl CODERSTRUCT {
     /// ```
     #[inline]
     pub fn encode_char(self, c: char) -> Option<u8> {
-        let mut buf = [0u8; 4];
-        let utf8 = c.encode_utf8(&mut buf).as_bytes();
-        let mut slice: &[u8] = utf8;
-        self.encode_grapheme(&mut slice)
+        ENCODE_TABLE.encode_char(c)
     }
 }
 impl CodePage for CODERSTRUCT {

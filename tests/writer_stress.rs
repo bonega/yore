@@ -6,8 +6,8 @@
 //! writes for complete, incomplete (strict + lossy + custom fallback), and
 //! nonstandard-ASCII codepages.
 
-use yore::code_pages::{CP437, CP864, CP874};
-use yore::DecodeError;
+use yore::code_pages::{CP1252, CP437, CP864, CP874};
+use yore::{CodePage, DecodeError};
 
 /// Deterministic byte with a controllable mix of ASCII / extended values so we
 /// hit all-ASCII, short/long ASCII prefix, sparse 16B/64B (including >32-byte
@@ -170,4 +170,110 @@ fn all_bytes_single_and_padded() {
     large[10] = 0xA1;
     large[550] = 0xFF;
     check_incomplete(&large);
+}
+
+fn check_encode_cp874(s: &str) {
+    let expected_checked: Result<Vec<u8>, ()> =
+        s.chars().map(|c| CP874.encode_char(c).ok_or(())).collect();
+    match (CP874.encode(s), expected_checked) {
+        (Ok(got), Ok(exp)) => assert_eq!(&*got, exp.as_slice(), "encode len {}", s.len()),
+        (Err(_), Err(())) => {}
+        (got, exp) => panic!(
+            "encode mismatch (len {}): got={:?} exp={:?}",
+            s.len(),
+            got,
+            exp
+        ),
+    }
+
+    let expected_lossy: Vec<u8> = s
+        .chars()
+        .map(|c| CP874.encode_char(c).unwrap_or(b'?'))
+        .collect();
+    assert_eq!(
+        &*CP874.encode_lossy(s, b'?'),
+        expected_lossy.as_slice(),
+        "encode_lossy len {}",
+        s.len()
+    );
+
+    // Also exercise the `&dyn CodePage` trait object dispatch path.
+    let dyn_cp: &dyn CodePage = &CP874;
+    assert_eq!(
+        &*dyn_cp.encode_lossy(s, b'?'),
+        expected_lossy.as_slice(),
+        "dyn encode_lossy len {}",
+        s.len()
+    );
+}
+
+#[test]
+fn bulk_encode_matches_char_oracle() {
+    // 1. Round-trip every mapped byte through decode_byte -> encode_char.
+    for b in 0u8..=255 {
+        let ch = CP437.decode_byte(b);
+        assert_eq!(CP437.encode_char(ch), Some(b), "CP437 byte {b}");
+        if let Some(ch) = CP874.decode_byte(b) {
+            assert_eq!(CP874.encode_char(ch), Some(b), "CP874 byte {b}");
+        }
+        if let Some(ch) = CP864.decode_byte(b) {
+            // CP864 maps some bytes to duplicate chars; encode_char must at least succeed.
+            assert!(CP864.encode_char(ch).is_some(), "CP864 byte {b}");
+        }
+        let ch1252 = CP1252.decode_byte(b);
+        assert_eq!(CP1252.encode_char(ch1252), Some(b), "CP1252 byte {b}");
+    }
+
+    // 2. Targeted strings exercising 2/3/4-byte UTF-8 chars straddling 64B/96B
+    //    SIMD boundaries, >32B ASCII runs, dense non-ASCII, and stack/heap cutoffs.
+    let mut cases: Vec<String> = vec![
+        String::new(),
+        "hello world".into(),
+        "é".into(),        // unmapped 2-byte in CP874
+        "\u{00A0}".into(), // mapped 2-byte in CP874
+        "ส".into(),        // mapped 3-byte in CP874
+        "🦀".into(),       // unmapped 4-byte
+    ];
+
+    // 2-, 3-, and 4-byte chars straddling every offset 58..=66 inside a >96-byte string.
+    for prefix in [
+        0usize, 1, 15, 31, 32, 33, 58, 59, 60, 61, 62, 63, 64, 65, 95,
+    ] {
+        for ch in ['\u{00A0}', 'ส', '🦀', 'é'] {
+            let mut s = "a".repeat(prefix);
+            s.push(ch);
+            s.push_str(&"b".repeat(100));
+            cases.push(s);
+        }
+    }
+
+    // Sparse mixed 2-byte + 3-byte + >32-byte ASCII runs across stack (<=512) and heap (>512).
+    for reps in [1usize, 3, 10, 16] {
+        let mut s = String::new();
+        for r in 0..reps {
+            s.push_str(&"A".repeat(40));
+            s.push(if r % 2 == 0 { 'ส' } else { '\u{00A0}' });
+        }
+        cases.push(s);
+    }
+
+    // Dense 2-byte, 3-byte, and 4-byte strings across stack & heap cutoffs.
+    for count in [1usize, 10, 40, 175, 220] {
+        cases.push("\u{00A0}".repeat(count));
+        cases.push("ส".repeat(count));
+        cases.push("🦀".repeat(count));
+    }
+
+    // Error at start, middle, and tail past the 512-byte stack cutoff.
+    for err_prefix in [0usize, 63, 250, 511, 512, 550] {
+        let mut s = "a".repeat(err_prefix);
+        s.push('ส');
+        s.push('🦀');
+        s.push_str(&"z".repeat(40));
+        cases.push(s);
+    }
+
+    for s in &cases {
+        check_encode_cp874(s);
+    }
 }

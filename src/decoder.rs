@@ -102,7 +102,7 @@ const STACK_BUF_SIZE: usize = STACK_INPUT_LIMIT * 3 + 1;
 /// `memcpy` aligned for vector loads after narrow 4-byte writes.
 #[cfg(feature = "alloc")]
 #[repr(C, align(16))]
-struct AlignedStackBuf<const N: usize>([MaybeUninit<u8>; N]);
+pub(crate) struct AlignedStackBuf<const N: usize>(pub(crate) [MaybeUninit<u8>; N]);
 
 /// A write cursor over a caller-owned byte buffer (either stack scratch space
 /// or a [`Vec<u8>`]'s spare capacity).
@@ -377,7 +377,7 @@ pub(crate) unsafe fn decode_dense_bytes<T: DecodeTable>(
 /// `*ptr.add(k) >= 0x80`).
 #[cfg(all(feature = "alloc", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-unsafe fn nonascii_mask_64(ptr: *const u8) -> u64 {
+pub(crate) unsafe fn nonascii_mask_64(ptr: *const u8) -> u64 {
     use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_movemask_epi8};
     let v0 = _mm_loadu_si128(ptr as *const __m128i);
     let v1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
@@ -406,7 +406,7 @@ const fn mask_is_dense_64(mask: u64) -> bool {
     not(all(target_arch = "x86_64", target_feature = "sse2"))
 ))]
 #[inline]
-fn contains_nonascii(v: usize) -> bool {
+pub(crate) fn contains_nonascii(v: usize) -> bool {
     const NONASCII_MASK: usize = 0x8080_8080_8080_8080_u64 as usize;
     (NONASCII_MASK & v) != 0
 }

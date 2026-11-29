@@ -5,13 +5,14 @@ use std::{
     io::{BufWriter, Write},
 };
 
-use codegen::Scope;
-
 use crate::UnicodeMapping;
 use anyhow::Result;
 
 use self::{
-    decoder::{build_complete_decode_table, build_incomplete_decode_table, build_incomplete_lossy_decode_table},
+    decoder::{
+        build_complete_decode_table, build_incomplete_decode_table,
+        build_incomplete_lossy_decode_table,
+    },
     encoder::build_encoder_internal,
 };
 
@@ -24,8 +25,7 @@ pub fn generate_coder(name: &str, definition: UnicodeMapping) -> Result<()> {
 }
 
 pub fn generate_code(name: &str, definition: UnicodeMapping) -> Result<String> {
-    let mut coder = Scope::new();
-    coder.push_impl(build_encoder_internal(name, &definition));
+    let encoder_code = build_encoder_internal(name, &definition);
 
     let is_complete = definition.iter().flatten().count() == 256;
 
@@ -67,8 +67,7 @@ pub fn generate_code(name: &str, definition: UnicodeMapping) -> Result<String> {
          //! See binary codegen crate\n\
          {}\n\
          {}",
-        replaced_template,
-        coder.to_string(),
+        replaced_template, encoder_code,
     );
 
     Ok(code)
