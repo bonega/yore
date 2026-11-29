@@ -6,7 +6,7 @@ use alloc::string::String;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 #[cfg(feature = "alloc")]
-use core::mem::{self, MaybeUninit};
+use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 
 /// A decode-table entry: the UTF-8 bytes of one codepoint packed as the
@@ -70,8 +70,20 @@ impl Entry {
     }
 }
 
+/// Zero-cost table lookup abstraction unifying complete, checked-incomplete,
+/// and fallback-incomplete bulk decoding behind a single shared engine.
 #[cfg(feature = "alloc")]
-const USIZE_SIZE: usize = mem::size_of::<usize>();
+pub(crate) trait DecodeTable: Copy {
+    type Error;
+
+    fn lookup(self, b: u8, pos: usize) -> Result<Entry, Self::Error>;
+}
+
+#[cfg(all(
+    feature = "alloc",
+    not(all(target_arch = "x86_64", target_feature = "sse2"))
+))]
+const USIZE_SIZE: usize = core::mem::size_of::<usize>();
 
 /// Inputs up to this length are decoded into a stack buffer first so we perform
 /// a single exact-sized heap allocation (zero `realloc`, zero over-allocation,
@@ -151,6 +163,7 @@ impl Utf8Cursor {
     ///
     /// # Safety
     /// At least `size_of::<usize>()` bytes of capacity must remain at the cursor.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     #[inline(always)]
     pub unsafe fn push_ascii_word(&mut self, word: usize) {
         debug_assert!(
@@ -168,7 +181,7 @@ impl Utf8Cursor {
     /// # Safety
     /// - `src` must be valid for a 64-byte unaligned read of ASCII bytes.
     /// - At least 64 bytes of capacity must remain at the cursor.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[inline(always)]
     pub unsafe fn copy_ascii_64(&mut self, src: *const u8) {
         debug_assert!(self.remaining() >= 64, "copy_ascii_64 overran buffer");
@@ -185,7 +198,7 @@ impl Utf8Cursor {
     ///   must have `>= 32` bytes remaining.
     /// - If `advance > 32`: `src` must be valid for a 64-byte read (`advance <= 64`)
     ///   and cursor must have `>= 64` bytes remaining.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[inline(always)]
     pub unsafe fn copy_ascii_run_up_to_64(&mut self, src: *const u8, advance: usize) {
         debug_assert!(advance <= 64, "copy_ascii_run_up_to_64 advance > 64");
@@ -250,10 +263,121 @@ pub(crate) unsafe fn decode_into_string<E>(
     }
 }
 
-/// 64-bit bitmask of non-ASCII bytes in the 64 bytes at `ptr`.
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+/// Decode a non-empty slice containing at least one non-ASCII byte, using a
+/// 64-byte SSE2 sparse bitmask + 8-byte-unrolled dense loop on `x86_64`.
+///
+/// # Safety
+/// `cursor` must have at least `src.len() * 3 + 1` bytes of capacity remaining.
+#[cfg(all(feature = "alloc", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-pub(crate) unsafe fn nonascii_mask_64(ptr: *const u8) -> u64 {
+pub(crate) unsafe fn decode_body<T: DecodeTable>(
+    table: T,
+    src: &[u8],
+    mut cursor: Utf8Cursor,
+) -> Result<Utf8Cursor, T::Error> {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut i = 0usize;
+
+    // Main 64-byte loop: requires 96 bytes remaining so every 32-byte (and rare
+    // 64-byte) overlapping ASCII copy from `ptr.add(i + pos)` stays strictly
+    // within `src` and leaves >= 96 bytes of cursor slack.
+    while i + 96 <= len {
+        let mut mask = nonascii_mask_64(ptr.add(i));
+        if mask == 0 {
+            cursor.copy_ascii_64(ptr.add(i));
+        } else if !mask_is_dense_64(mask) {
+            let mut pos = 0usize;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let entry = table.lookup(*ptr.add(i + bit), i + bit)?;
+                cursor.copy_ascii_run_up_to_64(ptr.add(i + pos), bit - pos);
+                cursor.push_entry(entry);
+                pos = bit + 1;
+                mask &= mask - 1;
+            }
+            cursor.copy_ascii_run_up_to_64(ptr.add(i + pos), 64 - pos);
+        } else {
+            cursor = decode_dense_bytes(table, ptr.add(i), i, 64, cursor)?;
+        }
+        i += 64;
+    }
+
+    decode_dense_bytes(table, ptr.add(i), i, len - i, cursor)
+}
+
+/// Portable word-at-a-time ASCII fast path for targets without `x86_64` SSE2.
+///
+/// # Safety
+/// `cursor` must have at least `src.len() * 3 + 1` bytes of capacity remaining.
+#[cfg(all(
+    feature = "alloc",
+    not(all(target_arch = "x86_64", target_feature = "sse2"))
+))]
+#[inline(always)]
+pub(crate) unsafe fn decode_body<T: DecodeTable>(
+    table: T,
+    src: &[u8],
+    mut cursor: Utf8Cursor,
+) -> Result<Utf8Cursor, T::Error> {
+    let ptr = src.as_ptr();
+    let mut i = 0usize;
+    let mut iter = src.chunks_exact(USIZE_SIZE);
+    for chunk in &mut iter {
+        let chunk: &[u8; USIZE_SIZE] = chunk.try_into().unwrap();
+        let word = usize::from_ne_bytes(*chunk);
+        if contains_nonascii(word) {
+            for (j, &b) in chunk.iter().enumerate() {
+                cursor.push_entry(table.lookup(b, i + j)?);
+            }
+        } else {
+            cursor.push_ascii_word(word);
+        }
+        i += USIZE_SIZE;
+    }
+    decode_dense_bytes(table, ptr.add(i), i, src.len() - i, cursor)
+}
+
+/// Tight 8-byte-unrolled dense decoder over `count` bytes starting at `src`
+/// (at input offset `base_pos`). Passing `count` directly lets the 64-byte
+/// loop eliminate the scalar remainder check as dead code.
+///
+/// # Safety
+/// - `src` must be valid for `count` readable bytes.
+/// - `cursor` must have at least `count * 3 + 1` bytes of capacity remaining.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) unsafe fn decode_dense_bytes<T: DecodeTable>(
+    table: T,
+    src: *const u8,
+    base_pos: usize,
+    count: usize,
+    mut cursor: Utf8Cursor,
+) -> Result<Utf8Cursor, T::Error> {
+    let mut k = 0usize;
+    while k + 8 <= count {
+        cursor.push_entry(table.lookup(*src.add(k), base_pos + k)?);
+        cursor.push_entry(table.lookup(*src.add(k + 1), base_pos + k + 1)?);
+        cursor.push_entry(table.lookup(*src.add(k + 2), base_pos + k + 2)?);
+        cursor.push_entry(table.lookup(*src.add(k + 3), base_pos + k + 3)?);
+        cursor.push_entry(table.lookup(*src.add(k + 4), base_pos + k + 4)?);
+        cursor.push_entry(table.lookup(*src.add(k + 5), base_pos + k + 5)?);
+        cursor.push_entry(table.lookup(*src.add(k + 6), base_pos + k + 6)?);
+        cursor.push_entry(table.lookup(*src.add(k + 7), base_pos + k + 7)?);
+        k += 8;
+    }
+    while k < count {
+        cursor.push_entry(table.lookup(*src.add(k), base_pos + k)?);
+        k += 1;
+    }
+    Ok(cursor)
+}
+
+/// 64-bit bitmask of non-ASCII bytes in the 64 bytes at `ptr` (bit `k` set iff
+/// `*ptr.add(k) >= 0x80`).
+#[cfg(all(feature = "alloc", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+unsafe fn nonascii_mask_64(ptr: *const u8) -> u64 {
     use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_movemask_epi8};
     let v0 = _mm_loadu_si128(ptr as *const __m128i);
     let v1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
@@ -269,17 +393,20 @@ pub(crate) unsafe fn nonascii_mask_64(ptr: *const u8) -> u64 {
 /// Cheap 4-instruction density heuristic for a 64-byte mask: true when there
 /// are 4 consecutive non-ASCII bytes (99.4% false on 10% non-ASCII, 98% true
 /// on 50% non-ASCII, 100% true on extended/all-bad).
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-pub(crate) const fn mask_is_dense_64(mask: u64) -> bool {
+const fn mask_is_dense_64(mask: u64) -> bool {
     let pairs = mask & (mask >> 1);
     (pairs & (pairs >> 2)) != 0
 }
 
 //lifted from std internal
-#[cfg(feature = "alloc")]
+#[cfg(all(
+    feature = "alloc",
+    not(all(target_arch = "x86_64", target_feature = "sse2"))
+))]
 #[inline]
-pub(crate) fn contains_nonascii(v: usize) -> bool {
+fn contains_nonascii(v: usize) -> bool {
     const NONASCII_MASK: usize = 0x8080_8080_8080_8080_u64 as usize;
     (NONASCII_MASK & v) != 0
 }
