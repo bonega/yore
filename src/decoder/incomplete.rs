@@ -60,7 +60,6 @@ pub(crate) fn decode_helper<'a>(
     bytes: &'a [u8],
     fallback: Option<char>,
 ) -> Result<Cow<'a, str>, DecodeError> {
-    let fallback: Option<Entry> = fallback.map(Entry::from_char);
     if bytes.is_ascii() {
         let s = unsafe { core::str::from_utf8_unchecked(bytes) };
         return Ok(s.into());
@@ -68,7 +67,10 @@ pub(crate) fn decode_helper<'a>(
 
     match fallback {
         None => decode_checked_slow(table, bytes).map(Cow::Owned),
-        Some(fb) => Ok(decode_fallback_slow(table, bytes, fb).into()),
+        Some(fb) if (fb as u32) < 0x10000 => {
+            Ok(decode_fallback_slow(table, bytes, Entry::from_char(fb)).into())
+        }
+        Some(fb) => Ok(decode_fallback_4byte_slow(table, bytes, fb).into()),
     }
 }
 
@@ -85,7 +87,8 @@ fn decode_checked_slow(table: &Table, bytes: &[u8]) -> Result<String, DecodeErro
     }
 }
 
-/// Out-of-line fallback decoder (`decode_lossy_fallback`), infallible.
+/// Out-of-line fallback decoder (`decode_lossy_fallback`), infallible for BMP
+/// fallback characters (1..=3 UTF-8 bytes).
 #[cfg(feature = "alloc")]
 #[inline(never)]
 fn decode_fallback_slow(table: &Table, bytes: &[u8], fb: Entry) -> String {
@@ -97,6 +100,22 @@ fn decode_fallback_slow(table: &Table, bytes: &[u8], fb: Entry) -> String {
     s
 }
 
+/// Cold fallback decoder for supplementary-plane fallback characters (`>= U+10000`,
+/// 4 UTF-8 bytes), which do not fit in a 3-byte [`Entry`].
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn decode_fallback_4byte_slow(table: &Table, bytes: &[u8], fb: char) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        match table[b as usize] {
+            Some(entry) => out.push(entry.to_char()),
+            None => out.push(fb),
+        }
+    }
+    out
+}
+
 /// Same as `decode_helper`, but has no optimizations for ASCII.
 /// Needed by CP864 and EBCDIC codepages.
 #[cfg(feature = "alloc")]
@@ -106,13 +125,15 @@ pub(crate) fn decode_helper_non_ascii<'a>(
     bytes: &'a [u8],
     fallback: Option<char>,
 ) -> Result<Cow<'a, str>, DecodeError> {
-    let fallback: Option<Entry> = fallback.map(Entry::from_char);
     if bytes.is_empty() {
         return Ok(Cow::Borrowed(""));
     }
     match fallback {
         None => decode_non_ascii_checked_slow(table, bytes).map(Cow::Owned),
-        Some(fb) => Ok(decode_non_ascii_fallback_slow(table, bytes, fb).into()),
+        Some(fb) if (fb as u32) < 0x10000 => {
+            Ok(decode_non_ascii_fallback_slow(table, bytes, Entry::from_char(fb)).into())
+        }
+        Some(fb) => Ok(decode_fallback_4byte_slow(table, bytes, fb).into()),
     }
 }
 

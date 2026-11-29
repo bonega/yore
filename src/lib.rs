@@ -269,4 +269,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn decode_lossy_fallback_4byte_char() {
+        // Pure ASCII fast path must not panic on 4-byte fallback char.
+        assert_eq!(CP874.decode_lossy_fallback(b"hello", '🦀'), "hello");
+        // Undefined byte (0xDB in CP874) and valid non-ASCII byte (0x80 = '€').
+        assert_eq!(CP874.decode_lossy_fallback(b"a\x80\xDBb", '🦀'), "a€🦀b");
+        // Non-ASCII-optimized incomplete codepage (CP864: 0x25 = '٪', 0x9F = undefined).
+        assert_eq!(CP864.decode_lossy_fallback(b"\x25\x9F", '🦀'), "٪🦀");
+        assert_eq!(CP864.decode_lossy_fallback(b"", '🦀'), "");
+    }
 }

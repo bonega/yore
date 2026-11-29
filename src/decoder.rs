@@ -251,15 +251,15 @@ pub(crate) unsafe fn decode_into_string<E>(
     input_len: usize,
     fill: impl FnOnce(Utf8Cursor) -> Result<Utf8Cursor, E>,
 ) -> Result<String, E> {
-    let cap = decode_output_cap(input_len).expect("capacity overflow");
     let mut stack = AlignedStackBuf([MaybeUninit::<u8>::uninit(); STACK_BUF_SIZE]);
     let mut heap: Vec<u8> = Vec::new();
     let use_stack = input_len <= STACK_INPUT_LIMIT;
-    let base = if use_stack {
-        stack.0.as_mut_ptr().cast::<u8>()
+    let (base, cap) = if use_stack {
+        (stack.0.as_mut_ptr().cast::<u8>(), input_len * 3 + 1)
     } else {
+        let cap = decode_output_cap(input_len).expect("capacity overflow");
         heap.reserve_exact(cap);
-        heap.as_mut_ptr()
+        (heap.as_mut_ptr(), cap)
     };
     let cursor = Utf8Cursor::from_raw_parts(base, cap);
     let cursor = fill(cursor)?;
