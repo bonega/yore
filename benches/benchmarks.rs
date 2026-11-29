@@ -105,6 +105,46 @@ fn decode_lossy(
     group.finish();
 }
 
+fn decode_complete(
+    c: &mut Criterion,
+    label: &str,
+    sizes: &[usize],
+    mut setup: impl FnMut(&mut Lcg128Xsl64, usize) -> Vec<u8>,
+) {
+    let mut rng_yore = Pcg64::seed_from_u64(42);
+    let mut group = c.benchmark_group(label);
+    for size in sizes {
+        configure_for_size(&mut group, *size);
+        group
+            .throughput(Throughput::Bytes(*size as u64))
+            .bench_with_input(BenchmarkId::from_parameter(size), size, |b, size| {
+                let input = setup(&mut rng_yore, *size);
+                b.iter_with_large_drop(|| CP437.decode(&input))
+            });
+    }
+    group.finish();
+}
+
+fn decode_lossy_fallback(
+    c: &mut Criterion,
+    label: &str,
+    sizes: &[usize],
+    mut setup: impl FnMut(&mut Lcg128Xsl64, usize) -> Vec<u8>,
+) {
+    let mut rng_yore = Pcg64::seed_from_u64(42);
+    let mut group = c.benchmark_group(label);
+    for size in sizes {
+        configure_for_size(&mut group, *size);
+        group
+            .throughput(Throughput::Bytes(*size as u64))
+            .bench_with_input(BenchmarkId::from_parameter(size), size, |b, size| {
+                let input = setup(&mut rng_yore, *size);
+                b.iter_with_large_drop(|| CP874.decode_lossy_fallback(&input, '?'))
+            });
+    }
+    group.finish();
+}
+
 /// Per-byte allocation-free decoding. CP437 is a complete codepage
 /// (`decode_byte -> char`); CP874 is incomplete (`-> Option<char>`).
 /// Inputs span the full 0..=255 range to exercise 1/2/3-byte mappings.
@@ -164,6 +204,10 @@ fn sample_extended_bytes(rng: &mut impl RngCore, n: usize) -> Vec<u8> {
     (0..n).map(|_| (128..128 + 90).sample_single(rng)).collect()
 }
 
+fn sample_high_bytes(rng: &mut impl RngCore, n: usize) -> Vec<u8> {
+    (0..n).map(|_| (128..=255).sample_single(rng)).collect()
+}
+
 fn sample_mostly_ascii_strings(rng: &mut impl RngCore, n: usize) -> String {
     let choices = ['a', 'ส'];
     let weights = [9, 1];
@@ -210,6 +254,14 @@ fn bench(c: &mut Criterion) {
         sizes,
         sample_mostly_ascii_bytes,
     );
+    decode_complete(c, "decode_complete/extended", sizes, sample_high_bytes);
+    decode_lossy_fallback(
+        c,
+        "decode_lossy_fallback/mostly_ascii",
+        sizes,
+        sample_mostly_ascii_bytes,
+    );
+    decode_lossy_fallback(c, "decode_lossy_fallback/all_bad", sizes, all_bad_bytes);
 
     encode_checked(
         c,
