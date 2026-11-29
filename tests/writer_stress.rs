@@ -1,16 +1,17 @@
-//! Bounded differential stress test for the bulk decode path (`Utf8Cursor`).
+//! Bounded differential stress test for the bulk decode/encode cursors
+//! (`Utf8Cursor` and `EncodeCursor`).
 //!
-//! Mirrors the `decode_byte` fuzz oracle but over a small, deterministic input
-//! space so it is cheap enough to run under Miri. It walks input lengths across
-//! the SIMD 16B/64B loop boundaries, stack-vs-heap crossover, and exact-tail
-//! writes for complete, incomplete (strict + lossy + custom fallback), and
-//! nonstandard-ASCII codepages.
+//! Mirrors the `decode_byte` / `encode_char` fuzz oracles over a small,
+//! deterministic input space so it is cheap enough to run under Miri. It walks
+//! input lengths across the 64B/96B SSE2 windows, stack-vs-heap crossover, and
+//! exact-tail writes for complete, incomplete (strict + lossy + custom
+//! fallback), and nonstandard-ASCII codepages.
 
 use yore::code_pages::{CP1252, CP437, CP864, CP874};
 use yore::{CodePage, DecodeError};
 
 /// Deterministic byte with a controllable mix of ASCII / extended values so we
-/// hit all-ASCII, short/long ASCII prefix, sparse 16B/64B (including >32-byte
+/// hit all-ASCII, short/long ASCII prefix, sparse 64B (including >32-byte
 /// ASCII runs inside a 64-byte chunk), and dense non-ASCII paths.
 fn byte_at(i: usize, kind: u8) -> u8 {
     match kind {
@@ -18,7 +19,7 @@ fn byte_at(i: usize, kind: u8) -> u8 {
         1 => 0xE0u8.wrapping_add((i % 32) as u8), // all extended -> dense path
         2 => {
             if i % 11 == 5 {
-                0xA1 // sparse ~9% non-ASCII -> sparse 16B/64B paths
+                0xA1 // sparse ~9% non-ASCII -> sparse 64B path
             } else {
                 b'A' + (i % 26) as u8
             }
@@ -108,7 +109,7 @@ fn check_nonstandard_ascii(data: &[u8]) {
 #[test]
 fn bulk_decode_matches_per_byte_oracle() {
     // Exhaustive small lengths up to 40 (matching the original Miri budget),
-    // plus targeted boundary lengths across the 16B/64B/96B SIMD windows and
+    // plus targeted boundary lengths across the 64B/96B SIMD windows and
     // the 64B (32-bit) / 512B (64-bit) stack-buffer cutoffs.
     let mut lengths: Vec<usize> = (0..=40).collect();
     lengths.extend_from_slice(&[63, 64, 65, 95, 96, 97, 129, 512, 513]);
@@ -123,10 +124,10 @@ fn bulk_decode_matches_per_byte_oracle() {
         }
     }
 
-    // Verify 1-, 2-, and 3-byte custom fallback chars across SIMD & stack/heap cutoffs.
+    // Verify 1-, 2-, 3-, and 4-byte custom fallback chars across SIMD & stack/heap cutoffs.
     for len in [17, 100, 520] {
         let data: Vec<u8> = (0..len).map(|i| byte_at(i, 5)).collect();
-        for fb in ['?', 'é', '€'] {
+        for fb in ['?', 'é', '€', '🦀'] {
             let expected: String = data
                 .iter()
                 .map(|&b| CP874.decode_byte(b).unwrap_or(fb))
@@ -152,8 +153,8 @@ fn all_bytes_single_and_padded() {
     }
 
     // Undefined byte at every position across a 100-byte sparse and dense buffer
-    // to verify exact error offset reporting in every branch (prefix, 64B sparse,
-    // 16B sparse, dense, exact tail, and final byte).
+    // to verify exact error offset reporting in every branch (64B sparse, dense,
+    // 8-byte unrolled tail, scalar tail, and final byte).
     for err_pos in [0, 1, 7, 15, 16, 31, 32, 48, 63, 64, 65, 95, 98, 99] {
         let mut sparse = vec![b'A'; 100];
         sparse[0] = 0xA1;

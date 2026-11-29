@@ -129,11 +129,12 @@ jobs:
       - name: Run clippy (all features)
         run: nix develop --command cargo clippy --all-targets --all-features -- -D warnings
 
-  # Miri validates the hand-written `unsafe` in the bulk decoder's `Utf8Writer`
-  # (overshoot writes into uninitialized capacity, pointer provenance, cursor
-  # arithmetic, endianness). The libFuzzer targets can't run under Miri, so the
-  # deterministic `writer_stress` sweep is the harness that exercises it. Uses
-  # the nightly-with-Miri toolchain from the `.#miri` dev shell (flake.nix).
+  # Miri validates the hand-written `unsafe` in the bulk decoder/encoder cursors
+  # (`Utf8Cursor` / `EncodeCursor`: overshoot writes into uninitialized capacity,
+  # pointer provenance, cursor arithmetic, endianness). The libFuzzer targets
+  # can't run under Miri, so the deterministic `writer_stress` sweep is the
+  # harness that exercises it. Uses the nightly-with-Miri toolchain from the
+  # `.#miri` dev shell (flake.nix).
   miri:
     runs-on: ubuntu-latest
     env:
